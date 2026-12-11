@@ -47,6 +47,14 @@
   .fill.red{background:linear-gradient(90deg,#d84a3e,#ff7a5c)}
   .fill.orange{background:linear-gradient(90deg,#c9822a,#ffc15c)}
   .fill.blue{background:linear-gradient(90deg,#2f7fd0,#6cc6ff)}
+  .fill.wet{background:linear-gradient(90deg,#4a90b8,#9ad6f0)}
+  .bar .val{font-size:11px;color:var(--dim);min-width:34px;text-align:right}
+  #cond{font-size:13px;background:var(--panel);border:1px solid var(--line);border-radius:10px;padding:4px 10px;line-height:1.35;transition:color .4s}
+  #condTip{font-size:12px;opacity:.9}
+  #condTip:empty{display:none}
+  #cond.shiver #condMain{animation:shiver .18s linear infinite}
+  @keyframes shiver{25%{transform:translateX(-1px)}75%{transform:translateX(1px)}}
+  #coldVig{position:fixed;inset:0;pointer-events:none;opacity:0;transition:opacity 1.5s;background:radial-gradient(ellipse at center,rgba(0,0,0,0) 55%,rgba(140,190,255,.35) 85%,rgba(200,230,255,.55) 100%)}
   #warn{font-size:13px;color:#9fd8ff;background:var(--panel);border:1px solid var(--line);border-radius:10px;padding:4px 10px}
 
   #bottom{position:absolute;left:50%;bottom:16px;transform:translateX(-50%);display:flex;flex-direction:column;align-items:center;gap:8px}
@@ -165,9 +173,11 @@
 <canvas id="c"></canvas>
 
 <div id="hud" class="hidden">
+  <div id="coldVig"></div>
   <div id="topbar">
     <span id="tIcon">☀️</span><span id="tTime">08:00</span><span class="sep"></span>
-    <span>🌡️</span><span id="tTemp">20 °C</span><span class="sep"></span>
+    <span id="tWeather">☀️ Sonnig</span><span class="sep"></span>
+    <span>🌡️</span><span id="tTemp" title="Gefühlte Temperatur">20 °C</span><span class="sep"></span>
     <span id="tDay">Tag 1</span><span class="sep"></span><span id="tBiome">Wiese</span><span class="sep"></span><span id="tName" style="color:var(--acc)"></span>
   </div>
   <div id="topright">
@@ -181,6 +191,9 @@
   <div id="toast"></div>
   <div id="bars">
     <div id="warn" class="hidden"></div>
+    <div id="cond"><div id="condMain">👕 Trocken · 🙂 Warm</div><div id="condTip"></div></div>
+    <div class="bar" title="Körperwärme"><span>🌡️</span><div class="track"><div id="bBody" class="fill"></div></div><span id="bodyVal" class="val">37.0°</span></div>
+    <div class="bar" title="Nässe"><span>💦</span><div class="track"><div id="bWet" class="fill wet"></div></div></div>
     <div class="bar"><span>❤️</span><div class="track"><div id="bHealth" class="fill red"></div></div></div>
     <div class="bar"><span>🍖</span><div class="track"><div id="bHunger" class="fill orange"></div></div></div>
     <div class="bar"><span>💧</span><div class="track"><div id="bThirst" class="fill blue"></div></div></div>

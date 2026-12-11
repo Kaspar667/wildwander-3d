@@ -9,6 +9,10 @@ import { GLTFLoader } from 'three/addons/loaders/GLTFLoader.js';
 // ---------- Helpers ----------
 import { clamp, lerp, smooth, mulberry32, hash2 } from './world/util.js';
 import { ProceduralEarth, WORLD_HALF, toLatLon, fromLatLon, fmtLatLon } from './world/terrain.js';
+import {
+  SURVIVAL_TUNING as ST, newWeather, stepWeather, setWeather, weatherLabel, weatherIcon, stepSurvival, coldStage,
+  sprintFactor, fireHeatAt, fireRainDrain, describe, migrateSurvival,
+} from './world/survival.js';
 const $ = id => document.getElementById(id);
 const rnd = (a, b) => a + Math.random() * (b - a);
 const rint = (a, b) => Math.floor(rnd(a, b + 1));
@@ -24,6 +28,7 @@ const ITEMS = {
   fish_raw: { n: 'Roher Fisch', i: '🐟', food: { hu: 8, he: -6 } }, fish_cooked: { n: 'Gebratener Fisch', i: '🍢', food: { hu: 35, he: 6 } },
   pot: { n: 'Tonkrug (leer)', i: '🏺', d: 'Am Wasser mit E füllen, später unterwegs trinken.' }, pot_full: { n: 'Tonkrug (Wasser)', i: '🫗', food: { th: 40 }, ret: 'pot' },
   bandage: { n: 'Verband', i: '🩹', d: 'Heilt 30 Leben.', food: { he: 30 } },
+  cloak: { n: 'Grasumhang', i: '🧥', d: 'Geflochtener Umhang: lässt Regen viel langsamer durch. Im Gürtel mit 1–5 an- oder ablegen (muss in der Tasche bleiben). Gegen Schwimmen hilft er nicht.', wear: true },
   axe1: { n: 'Steinaxt', i: '🪓', d: 'Fällt Bäume. Dein erstes richtiges Werkzeug.', tool: 'axe', p: 1, dur: 40, tier: 'I' },
   pick1: { n: 'Steinhacke', i: '⛏️', d: 'Baut Felsen ab: Steine, Feuerstein, Kupfererz.', tool: 'pick', p: 1, dur: 40, tier: 'I' },
   rod: { n: 'Angel', i: '🎣', d: 'Am Wasser auswerfen, beim Biss klicken.', tool: 'rod', p: 1, dur: 30, tier: '' },
@@ -39,6 +44,7 @@ const RECIPES = [
   { out: 'rod', req: { stick: 4, fiber: 4 } },
   { out: 'pot', req: { clay: 3 } },
   { out: 'bandage', req: { fiber: 4 } },
+  { out: 'cloak', req: { fiber: 12, stick: 2 } },
   { out: 'axe2', req: { stick: 2, flint: 3, fiber: 2 }, bench: true },
   { out: 'pick2', req: { stick: 2, flint: 4, fiber: 2 }, bench: true },
   { out: 'axe3', req: { log: 1, copper: 3 }, bench: true },
@@ -183,6 +189,59 @@ const cloudMat = new THREE.MeshLambertMaterial({ color: 0xffffff, flatShading: t
     grp.userData.wx = r() * 800; grp.userData.wz = r() * 800; grp.position.y = 75 + r() * 25;
     scene.add(grp); clouds.push(grp);
   }
+}
+
+// ---------- Regen: Linien in einer Box um die Kamera (eine Draw-Call, CPU-Update) ----------
+const RAIN = (() => {
+  const N = 1400, R = 22, Y0 = -8, Y1 = 22, LEN = 0.55;
+  const pos = new Float32Array(N * 6), spd = new Float32Array(N), r = mulberry32(99);
+  const g = new THREE.BufferGeometry(); g.setAttribute('position', new THREE.BufferAttribute(pos, 3));
+  const mat = new THREE.LineBasicMaterial({ color: 0xa9c4dc, transparent: true, opacity: 0.55, depthWrite: false });
+  const mesh = new THREE.LineSegments(g, mat); mesh.frustumCulled = false; mesh.visible = false; scene.add(mesh);
+  const drops = new Float32Array(N * 3); // x, y, z relativ zur Kamera
+  for (let i = 0; i < N; i++) { drops[i * 3] = (r() * 2 - 1) * R; drops[i * 3 + 1] = Y0 + r() * (Y1 - Y0); drops[i * 3 + 2] = (r() * 2 - 1) * R; spd[i] = 16 + r() * 6; }
+  return { N, R, Y0, Y1, LEN, pos, spd, drops, g, mesh, mat, r };
+})();
+// clear = { x, z, r, top } (kamerarelativ): unter Dach keine Tropfen über dem Spieler
+function updateRain(dt, intensity, clear) {
+  const R = RAIN; R.mesh.visible = intensity > 0.02;
+  if (!R.mesh.visible) return;
+  R.mesh.position.copy(camera.position);
+  const n = Math.floor(R.N * Math.min(1, intensity)), wind = 1.5 + intensity * 2;
+  for (let i = 0; i < n; i++) {
+    const k = i * 3; let y = R.drops[k + 1] - R.spd[i] * dt;
+    if (y < R.Y0) { y = R.Y1; R.drops[k] = (R.r() * 2 - 1) * R.R; R.drops[k + 2] = (R.r() * 2 - 1) * R.R; }
+    R.drops[k + 1] = y;
+    const x = R.drops[k], z = R.drops[k + 2], o = i * 6;
+    let hide = false;
+    if (clear) { const dx = x - clear.x, dz = z - clear.z; hide = dx * dx + dz * dz < clear.r * clear.r && y < clear.top; }
+    const len = hide ? 0 : R.LEN * (0.6 + intensity * 0.6);
+    R.pos[o] = x; R.pos[o + 1] = y; R.pos[o + 2] = z;
+    R.pos[o + 3] = x - wind * 0.03; R.pos[o + 4] = y + len; R.pos[o + 5] = z;
+  }
+  R.g.setDrawRange(0, n * 2); R.g.attributes.position.needsUpdate = true;
+  R.mat.opacity = 0.35 + 0.3 * intensity;
+}
+// Regengeräusch: gefiltertes Rauschen (WebAudio, startet erst nach Nutzerklick). Unter Dach dumpf und leiser.
+const RAIN_AUDIO = { ctx: null, gain: null, filt: null };
+function initRainAudio() {
+  if (RAIN_AUDIO.ctx) { if (RAIN_AUDIO.ctx.state === 'suspended') RAIN_AUDIO.ctx.resume(); return; }
+  try {
+    const ctx = new (window.AudioContext || window.webkitAudioContext)();
+    const buf = ctx.createBuffer(1, ctx.sampleRate * 2, ctx.sampleRate), d = buf.getChannelData(0);
+    for (let i = 0; i < d.length; i++) d[i] = Math.random() * 2 - 1;
+    const src = ctx.createBufferSource(); src.buffer = buf; src.loop = true;
+    const filt = ctx.createBiquadFilter(); filt.type = 'lowpass'; filt.frequency.value = 2500;
+    const gain = ctx.createGain(); gain.gain.value = 0;
+    src.connect(filt).connect(gain).connect(ctx.destination); src.start();
+    Object.assign(RAIN_AUDIO, { ctx, gain, filt });
+  } catch (_) { /* kein Audio – egal */ }
+}
+function updateRainAudio(intensity, roofed, active) {
+  const A = RAIN_AUDIO; if (!A.ctx) return;
+  const now = A.ctx.currentTime;
+  A.gain.gain.setTargetAtTime(active ? intensity * (roofed ? 0.1 : 0.16) : 0, now, 0.4);
+  A.filt.frequency.setTargetAtTime(roofed ? 500 : 2600, now, 0.3);
 }
 
 // ---------- Spatial grid (Welt-Meter, 8-m-Zellen) ----------
@@ -718,14 +777,26 @@ function groundAt(x, z, fromY = Infinity) {
   }
   return h;
 }
-function sheltered() {
-  for (const b of query(P.pos.x, P.pos.z, 2.5)) {
-    if (b.kind !== 'build' || !['roof', 'floor', 'foundation'].includes(b.type) || b.y < P.pos.y + 1.6) continue;
-    const [lx, lz] = toLocal(b, P.pos.x, P.pos.z);
-    if (Math.abs(lx) < 1.1 && Math.abs(lz) < 1.1) return true;
+// Dach-Prüfung: Liegt DIREKT ÜBER dem Punkt (x, y, z) ein schützendes Bauteil?
+// Zählt nur Teile, deren Fläche senkrecht über dem Punkt liegt (Dachschräge, Boden/Fundament als Decke,
+// Unterstand). Wände daneben zählen nicht.
+const ROOF_PARTS = {
+  roof: { minH: 1.6, ex: 1.1, ez: 1.1 }, floor: { minH: 1.6, ex: 1.05, ez: 1.05 }, foundation: { minH: 1.6, ex: 1.05, ez: 1.05 },
+  leanto: { minH: -0.5, ex: 1.25, ez: 1.0, z0: -0.9, z1: 1.0 }, // Unterstand: Dachfläche von lz −1,05 bis +0,95
+};
+function roofAbove(x, z, y, maxH = 14) {
+  for (const b of query(x, z, 2.5)) {
+    if (b.kind !== 'build' || !b.alive) continue;
+    const r = ROOF_PARTS[b.type]; if (!r) continue;
+    if (b.y < y + r.minH || b.y > y + maxH) continue;
+    const [lx, lz] = toLocal(b, x, z);
+    if (Math.abs(lx) >= r.ex) continue;
+    if (r.z0 !== undefined ? (lz < r.z0 || lz > r.z1) : Math.abs(lz) >= r.ez) continue;
+    return b;
   }
-  return false;
+  return null;
 }
+function sheltered() { return !!roofAbove(P.pos.x, P.pos.z, P.pos.y); }
 
 // ---------- Statik: was liegt worauf? ----------
 function footprint(b) {
@@ -778,6 +849,11 @@ function sitOn(b) {
     if (S.time > 19 || S.time < 5) {
       fade(); feed('💤 Du schläfst bis zum Morgen…');
       if (S.time > 19) S.day++; S.time = 6.5; S.hunger = Math.max(0, S.hunger - 15); S.thirst = Math.max(0, S.thirst - 20); S.health = Math.min(100, S.health + 30);
+      // Nacht übersprungen: unter Dach oder am Feuer wacht man warm und trocken auf, draußen nass nicht
+      const cozy = roofAbove(P.seat.x, P.seat.z, P.seat.y) || builds.some(f => f.type === 'campfire' && f.fuel > 0 && Math.hypot(f.x - b.x, f.z - b.z) < ST.fireRadius);
+      if (cozy) { S.wet = 0; S.body = ST.bodyNormal; }
+      else if (S.wet > ST.wetWet) { S.wet *= 0.5; S.body = Math.min(S.body, ST.stage1 - 0.3); S.health = Math.max(5, S.health - 30); feed('🥶 Du hast nass und ohne Dach geschlafen…'); }
+      else { S.wet *= 0.3; S.body = Math.max(S.body, ST.stage1 + 0.2); }
     } else feed('🛏️ Hingelegt · ⭐ Spawnpunkt gesetzt');
   } else feed('🪑 Hingesetzt');
 }
@@ -801,7 +877,12 @@ const P = {
   pos: new THREE.Vector3(), vy: 0, yaw: 0, onGround: true, swimming: false,
   camYaw: 0.6, camPitch: 0.35, camDist: 7, fp: false, swing: 0, walkPh: 0, wave: 0, moving: false, seat: null,
 };
-const S = { health: 100, hunger: 100, thirst: 100, time: 8, day: 1, temp: 20 };
+// temp = gefühlte Umgebungstemperatur (Anzeige oben), body = Körpertemperatur, wet = Nässe 0..100, cloakOn = Umhang angelegt
+const S = { health: 100, hunger: 100, thirst: 100, time: 8, day: 1, temp: 20, body: ST.bodyNormal, wet: 0, cloakOn: false };
+let W = newWeather();          // Wetterzustand (world/survival.js), wird mitgespeichert
+// Laufende Survival-Infos fürs HUD (nicht gespeichert)
+const SV = { env: null, trendBody: 0, trendWet: 0, roof: null, atFire: false, shadeT: 0, shade: false, hudT: 0, lastStage: 0, timeScale: 1 };
+const cloakWorn = () => S.cloakOn && count('cloak') > 0;
 let spawn = { x: 0, z: 0 };
 function findSpawn() {
   for (let r = 0; r < 200; r += 3) for (let a = 0; a < 12; a++) {
@@ -950,6 +1031,7 @@ function useSlot(i) {
   const s = slots[i]; if (!s) return;
   const it = ITEMS[s.id];
   if (it.tool) { equipped = equipped === i ? -1 : i; uiDirty = true; return; }
+  if (it.wear) { S.cloakOn = !S.cloakOn; feed(S.cloakOn ? `${it.i} ${it.n} angelegt – Regen dringt langsamer durch` : `${it.i} ${it.n} abgelegt`); uiDirty = true; return; }
   if (it.food) {
     const f = it.food;
     if (f.hu) S.hunger = clamp(S.hunger + f.hu, 0, 100);
@@ -979,6 +1061,7 @@ function slotHTML(s, i, keyLabel) {
     const it = ITEMS[s.id];
     h += it.i;
     if (it.tool) { if (it.tier) h += `<span class="t">${it.tier}</span>`; h += `<span class="d"><i style="width:${s.dur / it.dur * 100}%"></i></span>`; }
+    else if (it.wear && S.cloakOn) h += `<span class="t">AN</span>`;
     else if (s.n > 1) h += `<span class="n">${s.n}</span>`;
   }
   return h + '</div>';
@@ -1105,6 +1188,9 @@ function renderPanel() {
         <kbd>T</kbd><div>Winken 👋</div>
         <div class="h">Tipps</div>
         <div>🌙</div><div>Nachts und in den Bergen wird es kalt. Ein Feuer oder Unterstand wärmt.</div>
+        <div>🌧️</div><div>Regen und Schwimmen machen nass, und nass kühlst du viel schneller aus (🌡️ Wärme, 💦 Nässe unten links). Dunkle Wolken kündigen einen Schauer an. Unter einem Dach (Dachschräge, Decke oder ⛺ Unterstand direkt über dir) bleibst du trocken. In der Sonne und am 🔥 Feuer trocknest du schneller, am besten am Feuer unter Dach.</div>
+        <div>🔥</div><div>Ein Lagerfeuer wärmt im Umkreis von ${ST.fireRadius} m („Am Feuer“). Starkregen löscht ein Feuer ohne Dach nach und nach. Mit einem 🪵 Holzscheit (E) zündest du es wieder an.</div>
+        <div>🧥</div><div>Grasumhang (12 Fasern + 2 Stöcke): Regen dringt langsamer durch. Im Gürtel mit 1–5 anlegen.</div>
         <div>🟤</div><div>Kupfererz aus Felsen am Feuer schmelzen (E) → Kupferwerkzeug an der Werkbank.</div>
         <div>💾</div><div>Das Spiel speichert automatisch in deinem Browser.</div>
       </div>
@@ -1363,7 +1449,7 @@ function requestLock() {
 const showPause = () => !locked() && started && !panel && !dead && !creator && !lockFailed;
 document.addEventListener('pointerlockchange', () => { $('pause').classList.toggle('hidden', !showPause()); });
 document.addEventListener('pointerlockerror', () => { lockFailed = true; $('pause').classList.add('hidden'); });
-$('pause').addEventListener('click', () => { $('pause').classList.add('hidden'); requestLock(); });
+$('pause').addEventListener('click', () => { $('pause').classList.add('hidden'); requestLock(); initRainAudio(); clock.getDelta(); });
 addEventListener('keydown', e => {
   if (e.code === 'Tab') e.preventDefault();
   if (!started || dead) return;
@@ -1761,11 +1847,84 @@ function collide(px, pz, py) {
   return [clamp(px, -WORLD_HALF + 50, WORLD_HALF - 50), clamp(pz, -WORLD_HALF + 50, WORLD_HALF - 50)];
 }
 
+// ---------- Umgebung für das Survival-System ----------
+const sunRay = new THREE.Raycaster(), sunDirW = new THREE.Vector3();
+function sunHeight() { return Math.sin((S.time - 6) / 24 * Math.PI * 2); }
+// Schatten: Dach über dir, Baumkrone über dir oder ein Gebäude zwischen dir und der Sonne (Raycast, alle 0,4 s)
+function inShade() {
+  if (SV.roof) return true;
+  for (const o of query(P.pos.x, P.pos.z, 4)) if (o.kind === 'tree' && o.alive && Math.hypot(o.x - P.pos.x, o.z - P.pos.z) < 1.5 * o.s) return true;
+  if (!buildMeshes.length) return false;
+  const a = (S.time - 6) / 24 * Math.PI * 2;
+  sunDirW.set(Math.cos(a) * 0.85, Math.sin(a), 0.45).normalize();
+  sunRay.set(new THREE.Vector3(P.pos.x - ORIGIN.x, P.pos.y + 1.4, P.pos.z - ORIGIN.z), sunDirW); sunRay.far = 40;
+  return sunRay.intersectObjects(buildMeshes, true).length > 0;
+}
+function survivalEnv() {
+  const tc = -1.5 + 5.5 * Math.cos((S.time - 14) / 24 * Math.PI * 2);
+  const cl = climate(P.pos.x, P.pos.z);
+  const sh = sunHeight(), night = sh < -0.05;
+  let air = cl.baseT - Math.max(0, P.pos.y) * cl.lapse + tc;
+  if (!night) air -= ST.cloudAirDrop * W.cloud;
+  SV.roof = roofAbove(P.pos.x, P.pos.z, P.pos.y);
+  const now = performance.now(); if (now >= SV.shadeT) { SV.shadeT = now + 400; SV.shade = inShade(); } // alle 0,4 s
+  // Wasser: Waten (Beine nass) vs. Schwimmen (ganz unter Wasser)
+  const depth = P.seat ? 0 : waterDepth(P.pos.x, P.pos.z), feetInWater = P.pos.y < waterAt(P.pos.x, P.pos.z) + 0.05;
+  const water = P.swimming ? 'swim' : depth > 0.15 && feetInWater ? 'wade' : 'none';
+  // Wärmstes Feuer in Reichweite; Fackeln wärmen ein bisschen
+  let fireHeat = 0, fireNear = 0;
+  for (const b of query(P.pos.x, P.pos.z, ST.fireRadius + 1)) {
+    if (b.kind !== 'build') continue;
+    const d = Math.hypot(b.x - P.pos.x, b.z - P.pos.z);
+    if (b.type === 'campfire' && b.fuel > 0 && Math.abs(b.y - P.pos.y) < 3) { const f = fireHeatAt(d); if (f.heat > fireHeat) { fireHeat = f.heat; fireNear = f.near; } }
+    else if (b.type === 'torch' && d < ST.torchRadius) fireHeat = Math.max(fireHeat, ST.torchHeat);
+  }
+  SV.atFire = fireNear > 0;
+  const sun = night ? 0 : smooth(-0.05, 0.3, sh) * (1 - W.cloud) * (SV.shade ? 0 : 1) * (W.rain > 0.05 ? 0 : 1);
+  return SV.env = { air, rain: W.rain, roof: !!SV.roof, water, sun, night, fireHeat, fireNear, cloak: cloakWorn() };
+}
+
+// Wetter, Körpertemperatur, Nässe, Feuer-Brennstoff – sdt = vergangene Spielzeit in s (Logik in world/survival.js)
+function tickSurvival(sdt) {
+  stepWeather(W, sdt);
+  const env = survivalEnv();
+  const b0 = S.body, w0 = S.wet;
+  const res = stepSurvival(S, env, sdt);
+  S.health -= res.damage;
+  // Trend (geglättet, pro Spielsekunde) für "Du wärmst dich auf" / "Du trocknest"
+  if (sdt > 0) { const k = Math.min(1, sdt * 1.5); SV.trendBody = lerp(SV.trendBody, (S.body - b0) / sdt, k); SV.trendWet = lerp(SV.trendWet, (S.wet - w0) / sdt, k); }
+  S.temp = lerp(S.temp, res.felt, Math.min(1, sdt * 0.8));
+  if (res.stage > SV.lastStage) { // Stufe verschlechtert sich → einmal deutlich melden
+    feed(['', '🥶 Dir ist kalt', '🥶 Du kühlst stark aus – Sprinten fällt schwer', '❄️ Unterkühlung! Du verlierst Leben'][res.stage]);
+  } else if (res.stage < SV.lastStage && res.stage === 0) feed('♨️ Dir ist wieder warm');
+  SV.lastStage = res.stage;
+
+  let warn = '';
+  if (S.hunger <= 0) { S.health -= sdt * 0.6; warn = '🍖 Du verhungerst!'; }
+  if (S.thirst <= 0) { S.health -= sdt * 0.8; warn = '💧 Du verdurstest!'; }
+  if (res.stage >= 3) warn = warn || '❄️ Unterkühlt – sofort ans Feuer!';
+  if (S.hunger > 45 && S.thirst > 45 && res.stage < ST.noRegenFromStage) S.health = Math.min(100, S.health + sdt * 0.25);
+  $('warn').textContent = warn; $('warn').classList.toggle('hidden', !warn);
+  if (S.health <= 0 && !dead) die();
+
+  // Fires: Brennstoff; ungeschützte Feuer verlieren bei Starkregen zusätzlich Brennstoff
+  for (const b of builds) if (b.type === 'campfire' && b.fuel > 0) {
+    const rd = W.rain >= ST.heavyRain ? fireRainDrain(W.rain, !!roofAbove(b.x, b.z, b.y)) : 0;
+    b.fuel -= sdt * (1 + rd);
+    if (b.fuel <= 0) {
+      b.fuel = 0;
+      if (rd > 0 && Math.hypot(b.x - P.pos.x, b.z - P.pos.z) < 25) toast('🌧️ Der Regen hat dein Feuer gelöscht – mit einem 🪵 Holzscheit (E) neu anzünden. Ein Dach darüber schützt es.');
+    }
+  }
+}
+
 // ---------- Update ----------
 const camTarget = new THREE.Vector3();
 function update(dt) {
+  // Spielzeit für Überleben/Wetter/Tageszeit (Zeitraffer nur per Debug: __survival.timeScale(n))
+  const sdt = dt * SV.timeScale;
   // Time
-  S.time += dt / 60; if (S.time >= 24) { S.time -= 24; S.day++; }
+  S.time += sdt / 60; if (S.time >= 24) { S.time -= 24; S.day++; }
 
   // Movement
   const inUI = !!panel;
@@ -1788,7 +1947,7 @@ function update(dt) {
   } else {
     const wDepth = waterDepth(P.pos.x, P.pos.z), wLevel = waterAt(P.pos.x, P.pos.z);
     P.swimming = wDepth > 1.15;
-    let speed = sprint && S.hunger > 5 ? 7.2 : 4.2;
+    let speed = sprint && S.hunger > 5 ? Math.max(4.2, 7.2 * sprintFactor(S.body)) : 4.2; // Kälte: schlechter sprinten
     if (P.swimming) speed = 2.6; else if (wDepth > 0.3) speed *= 0.7;
     if (moving) {
       mv.normalize();
@@ -1840,32 +1999,9 @@ function update(dt) {
 
   // Survival stats
   const drain = (sprint && moving ? 1.8 : 1);
-  S.hunger = Math.max(0, S.hunger - dt * 0.075 * drain);
-  S.thirst = Math.max(0, S.thirst - dt * 0.11 * drain);
-  // Temperature
-  const tc = -1.5 + 5.5 * Math.cos((S.time - 14) / 24 * Math.PI * 2);
-  const cl = climate(P.pos.x, P.pos.z);
-  let temp = cl.baseT - Math.max(0, P.pos.y) * cl.lapse + tc;
-  if (P.swimming) temp -= 6;
-  let warmth = 0;
-  for (const b of builds) {
-    const d = Math.hypot(b.x - P.pos.x, b.z - P.pos.z);
-    if (b.type === 'campfire' && b.fuel > 0 && d < 6) warmth = Math.max(warmth, 18 * (1 - d / 6) + 4);
-    if (b.type === 'leanto' && d < 2.2) warmth = Math.max(warmth, 8);
-    if (b.type === 'torch' && d < 2.5) warmth = Math.max(warmth, 4);
-  }
-  if (sheltered()) warmth = Math.max(warmth, 8);
-  temp += warmth; S.temp = lerp(S.temp, temp, Math.min(1, dt * 0.8));
-  let warn = '';
-  if (S.hunger <= 0) { S.health -= dt * 0.6; warn = '🍖 Du verhungerst!'; }
-  if (S.thirst <= 0) { S.health -= dt * 0.8; warn = '💧 Du verdurstest!'; }
-  if (S.temp < 6) { S.health -= dt * 0.35; warn = warn || '🥶 Dir ist kalt – such ein Feuer!'; }
-  if (S.hunger > 45 && S.thirst > 45 && S.temp >= 6) S.health = Math.min(100, S.health + dt * 0.25);
-  $('warn').textContent = warn; $('warn').classList.toggle('hidden', !warn);
-  if (S.health <= 0) die();
-
-  // Fires
-  for (const b of builds) if (b.type === 'campfire' && b.fuel > 0) { b.fuel -= dt; if (b.fuel <= 0) { b.fuel = 0; } }
+  S.hunger = Math.max(0, S.hunger - sdt * 0.075 * drain);
+  S.thirst = Math.max(0, S.thirst - sdt * 0.11 * drain);
+  tickSurvival(sdt);
 
   // Respawns
   respawnTick -= dt;
@@ -1898,6 +2034,7 @@ function update(dt) {
       else if (lit && count('ore')) hint.push('Erz schmelzen (E)');
       else if (count('log') && fire.fuel < 240) hint.push(lit ? `Holz nachlegen (E) · 🔥 ${Math.ceil(fire.fuel)}s` : 'Feuer anzünden (E)');
       else hint.push(lit ? `🔥 brennt noch ${Math.ceil(fire.fuel)}s` : 'Feuer aus – Holz nötig');
+      if (lit && W.rain >= ST.heavyRain && !roofAbove(fire.x, fire.z, fire.y)) hint.push('🌧️ Starkregen frisst das Feuer – Dach darüber schützt');
     } else if (bed) hint.push(SEAT[bed.type].lie ? (S.time > 19 || S.time < 5 ? 'Hinlegen & schlafen (E)' : 'Hinlegen (E)') : 'Hinsetzen (E)');
     else if (nearWater()) hint.push('Wasser trinken (E)');
     const t = getTarget();
@@ -1925,7 +2062,7 @@ function die() {
 }
 $('bRespawn').addEventListener('click', () => {
   for (let i = 5; i < 25; i++) slots[i] = null;
-  S.health = 70; S.hunger = 60; S.thirst = 60; S.temp = 18;
+  S.health = 70; S.hunger = 60; S.thirst = 60; S.temp = 18; S.body = 36.5; S.wet = 0; SV.lastStage = 0;
   placePlayer(spawn.x, spawn.z, groundAt(spawn.x, spawn.z)); standUp(true);
   dead = false; $('dead').classList.add('hidden'); uiDirty = true; save();
 });
@@ -1935,6 +2072,7 @@ const skyDay = new THREE.Color(0x8ccff5), skyNight = new THREE.Color(0x0b1230), 
 const hemiDay = new THREE.Color(0xcfe8ff), hemiNight = new THREE.Color(0x3c4f8a);
 const sunWarm = new THREE.Color(0xfff1d6), moonCol = new THREE.Color(0x9fb4ff);
 const tmpC = new THREE.Color(), tmpV = new THREE.Vector3();
+const skyGrey = new THREE.Color(0x8a939c), skyStorm = new THREE.Color();
 function updateVisuals(dt) {
   const t = performance.now() / 1000;
   // Sky
@@ -1942,15 +2080,19 @@ function updateVisuals(dt) {
   const day = smooth(-0.18, 0.25, sy);
   const dusk = (1 - smooth(0.0, 0.4, Math.abs(sy))) * 0.8;
   tmpC.copy(skyNight).lerp(skyDay, day).lerp(skySet, dusk * clamp(day * 2, 0, 1));
+  // Wetter: Bewölkung macht den Himmel grauer, Regenwolken dunkel, Regen bringt Nebel
+  const overcast = W.cloud * 0.55 + W.dark * 0.35;
+  tmpC.lerp(skyStorm.copy(skyGrey).multiplyScalar(0.25 + 0.75 * day * (1 - W.dark * 0.55)), clamp(overcast, 0, 0.9));
   scene.background.copy(tmpC); scene.fog.color.copy(tmpC);
+  scene.fog.near = lerp(110, 35, W.rain); scene.fog.far = lerp(320, 150, W.rain);
   const sunDir = tmpV.set(sx * 0.85, sy, 0.45).normalize();
   const useSun = sy > -0.05;
   sun.target.position.set(P.pos.x - ORIGIN.x, P.pos.y, P.pos.z - ORIGIN.z);
   sun.position.copy(sun.target.position).addScaledVector(sunDir, useSun ? 150 : -150);
-  sun.intensity = useSun ? 2.6 * smooth(-0.05, 0.3, sy) : 0.45 * smooth(0.05, 0.3, -sy);
+  sun.intensity = (useSun ? 2.6 * smooth(-0.05, 0.3, sy) : 0.45 * smooth(0.05, 0.3, -sy)) * (1 - 0.6 * W.cloud - 0.25 * W.dark);
   sun.color.copy(useSun ? sunWarm : moonCol);
   if (useSun && dusk > 0) sun.color.lerp(skySet, dusk * 0.6);
-  hemi.intensity = 0.35 + 0.85 * day;
+  hemi.intensity = (0.35 + 0.85 * day) * (1 - 0.3 * W.dark);
   hemi.color.copy(hemiNight).lerp(hemiDay, day);
   stars.material.opacity = 1 - smooth(0, 0.45, day);
   stars.position.copy(camera.position);
@@ -1964,7 +2106,10 @@ function updateVisuals(dt) {
     c.userData.wx += dt * 2.5;
     c.position.x = camera.position.x + wrap(c.userData.wx - cwx); c.position.z = camera.position.z + wrap(c.userData.wz - cwz);
   }
-  cloudMat.color.setScalar(0.35 + 0.65 * day);
+  // Wolken: mehr und dunkler, wenn ein Schauer kommt (Ankündigung)
+  cloudMat.color.setScalar((0.35 + 0.65 * day) * (1 - 0.62 * W.dark));
+  const nClouds = Math.round(clouds.length * (0.35 + 0.65 * W.cloud));
+  clouds.forEach((c, i) => { c.visible = i < nClouds; });
 
   // Fires
   const lit = builds.filter(b => (b.type === 'campfire' && b.fuel > 0) || b.type === 'torch').sort((p, q) => Math.hypot(p.x - P.pos.x, p.z - P.pos.z) - Math.hypot(q.x - P.pos.x, q.z - P.pos.z));
@@ -1991,6 +2136,9 @@ function updateVisuals(dt) {
   // Player model
   player.position.copy(P.pos);
   player.rotation.y = P.yaw;
+  // Zittern bei Kälte: nur die Figur bebt leicht – die Kamera folgt P.pos und bleibt ruhig
+  const stg = started ? coldStage(S.body) : 0;
+  if (stg > 0 && !creator) { const a = 0.006 * stg; player.position.x += Math.sin(t * 61) * a; player.position.z += Math.cos(t * 53) * a; player.rotation.y += Math.sin(t * 47) * 0.01 * stg; }
   if (P.swing > 0) P.swing -= dt;
   if (CH.mixer) {
     let base = 'Idle', ts = 1;
@@ -2033,6 +2181,13 @@ function updateVisuals(dt) {
   camera.position.x -= ORIGIN.x; camera.position.z -= ORIGIN.z; // in den Szenenraum
   $('cross').classList.toggle('hidden', !locked() && !P.fp);
 
+  // Regen um die Kamera; unter Dach bleibt der Bereich über dir frei (Dach-Prüfung), Geräusch wird dumpf
+  const roofB = started ? SV.roof : null;
+  const camWX = camera.position.x + ORIGIN.x, camWZ = camera.position.z + ORIGIN.z;
+  const active = started && !dead && !document.hidden && $('pause').classList.contains('hidden');
+  updateRain(active ? dt : 0, W.rain, roofB ? { x: P.pos.x - camWX, z: P.pos.z - camWZ, r: 2.8, top: roofB.y + 1.6 - camera.position.y } : null);
+  updateRainAudio(W.rain, !!roofB, active);
+
   // HUD
   if (started) {
     $('bHealth').style.width = S.health + '%'; $('bHunger').style.width = S.hunger + '%'; $('bThirst').style.width = S.thirst + '%';
@@ -2040,6 +2195,7 @@ function updateVisuals(dt) {
     $('tTime').textContent = `${String(hh).padStart(2, '0')}:${String(mm).padStart(2, '0')}`;
     $('tIcon').textContent = sy > 0.05 ? (dusk > 0.45 ? '🌅' : '☀️') : '🌙';
     $('tTemp').textContent = `${Math.round(S.temp)} °C`;
+    updateSurvivalHud(dt, sy < -0.05);
     $('tDay').textContent = `Tag ${S.day}`;
     $('tBiome').textContent = biomeName(P.pos.x, P.pos.z);
     processTiles(panel === 'map' ? 14 : 4);
@@ -2050,6 +2206,35 @@ function updateVisuals(dt) {
   if (equipped >= 0 && !(slots[equipped] && isTool(slots[equipped].id))) { equipped = -1; uiDirty = true; }
 }
 
+// ---------- Survival-HUD (kompakt in #bars) ----------
+const COND_COL = ['#9fe3b0', '#bfe3ff', '#7fb8ff', '#ff8f84'];
+function updateSurvivalHud(dt, night) {
+  SV.hudT -= dt; if (SV.hudT > 0) return; SV.hudT = 0.25;
+  const env = SV.env || survivalEnv();
+  // Wetter oben in der Leiste
+  $('tWeather').textContent = `${weatherIcon(W, night)} ${weatherLabel(W)}`;
+  // Balken: Wärme (Körpertemperatur 33–37 °C) und Nässe
+  const warmPct = clamp((S.body - 33) / (ST.bodyNormal - 33), 0, 1) * 100;
+  $('bBody').style.width = warmPct + '%';
+  $('bWet').style.width = S.wet + '%';
+  $('bodyVal').textContent = S.body.toFixed(1) + '°';
+  $('bBody').style.background = ['linear-gradient(90deg,#e0a040,#ffd27a)', 'linear-gradient(90deg,#7fb0d8,#c4e4ff)', 'linear-gradient(90deg,#3f7fd0,#8cc4ff)', 'linear-gradient(90deg,#5a6fd8,#a9b8ff)'][coldStage(S.body)];
+  const d = describe(S, env, { body: SV.trendBody, wet: SV.trendWet });
+  const parts = [d.wet === 'Trocken' ? '👕 Trocken' : `💦 ${d.wet}`];
+  if (d.cold) parts.push(`🥶 ${d.cold}`); else parts.push('🙂 Warm');
+  if (cloakWorn()) parts.push('🧥');
+  const line1 = parts.join(' · ');
+  const line2 = [d.trend, d.tip].filter(Boolean).join(' · ');
+  const el = $('cond');
+  if (el.dataset.l1 !== line1 || el.dataset.l2 !== line2) {
+    el.dataset.l1 = line1; el.dataset.l2 = line2;
+    $('condMain').textContent = line1; $('condTip').textContent = line2;
+  }
+  el.style.color = d.trend.startsWith('↑') ? '#ffcf7a' : COND_COL[d.level];
+  el.classList.toggle('shiver', d.level > 0);
+  $('coldVig').style.opacity = [0, 0.25, 0.5, 0.8][d.level];
+}
+
 // ---------- Save / load ----------
 const SAVE = 'wildwander3d_save_v1';
 let wiping = false;
@@ -2058,7 +2243,7 @@ function save() {
   const data = {
     pos: [P.pos.x, P.pos.y, P.pos.z], cam: [P.camYaw, P.camPitch, P.camDist], S, slots: slots.concat(cursor ? [] : []), equipped, spawn,
     builds: builds.map(b => ({ type: b.type, x: b.x, z: b.z, y: b.y, rot: b.rot, fuel: b.fuel, open: b.open })).concat(placing && placing.moving ? [{ ...placing.moving, ...placing.moving.data }] : []), char: CHAR,
-    v: 2, dead: [...deadMap].map(([id, r]) => [id, Math.round(r)]), berries: [...berryMap].map(([id, r]) => [id, Math.round(r)]),
+    v: 3, weather: W, dead: [...deadMap].map(([id, r]) => [id, Math.round(r)]), berries: [...berryMap].map(([id, r]) => [id, Math.round(r)]),
   };
   try { localStorage.setItem(SAVE, JSON.stringify(data)); } catch (_) {}
 }
@@ -2066,10 +2251,13 @@ function load() {
   let d; try { d = JSON.parse(localStorage.getItem(SAVE)); } catch (_) {}
   if (!d) return false;
   P.pos.set(...d.pos); [P.camYaw, P.camPitch, P.camDist] = d.cam; Object.assign(S, d.S);
+  // v1/v2 kannten weder Körpertemperatur, Nässe noch Wetter → sinnvolle Startwerte; kaputte Werte werden repariert
+  const sv = migrateSurvival(d); S.body = sv.body; S.wet = sv.wet; S.cloakOn = sv.cloakOn; W = sv.weather;
+  SV.lastStage = coldStage(S.body);
   slots = d.slots.slice(0, 25); while (slots.length < 25) slots.push(null);
   equipped = d.equipped; spawn = d.spawn || spawn;
   for (const b of d.builds) if (BUILDS[b.type]) addBuild(b.type, b.x, b.z, b.rot, { fuel: b.fuel, open: !!b.open, ...(b.y !== undefined ? { y: b.y } : {}) });
-  if (d.v === 2) { // ältere Spielstände hatten globale Objekt-Nummern → die Natur wächst dort einfach neu
+  if (d.v >= 2) { // ältere Spielstände hatten globale Objekt-Nummern → die Natur wächst dort einfach neu
     for (const [id, r] of d.dead || []) deadMap.set(id, r);
     for (const [id, r] of d.berries || []) berryMap.set(id, r);
   }
@@ -2077,7 +2265,9 @@ function load() {
   uiDirty = true; return true;
 }
 addEventListener('beforeunload', save);
-addEventListener('visibilitychange', () => { if (document.hidden) save(); });
+// Tab im Hintergrund: speichern; bei Rückkehr die Uhr zurücksetzen, damit kein riesiges dt entsteht
+addEventListener('visibilitychange', () => { if (document.hidden) save(); else clock.getDelta(); });
+addEventListener('focus', () => clock.getDelta());
 
 // ---------- Start ----------
 P.pos.set(spawn.x, terrainH(spawn.x, spawn.z), spawn.z);
@@ -2091,7 +2281,7 @@ function begin(fresh) {
   if (fresh) localStorage.removeItem(SAVE);
   const loaded = !fresh && load();
   placePlayer(P.pos.x, P.pos.z, loaded ? Math.max(P.pos.y, terrainH(P.pos.x, P.pos.z)) : undefined);
-  started = true;
+  started = true; initRainAudio(); clock.getDelta();
   $('start').classList.add('hidden'); $('hud').classList.remove('hidden');
   $('tName').textContent = CHAR.name;
   uiDirty = true;
@@ -2167,13 +2357,54 @@ addEventListener('pointerup', () => { cDrag = false; });
 addEventListener('pointermove', e => { if (creator && cDrag) P.yaw += e.movementX * 0.012; });
 
 // Debug handle (Konsole): wild.give('log', 10)
-window.wild = { CHAR, applyChar, openCreator, CH, addBuild, startPlacing, confirmPlacing, placeKey, getPlacing: () => placing, groundAt, collide, query, give, S, P, teleport, slots: () => slots, chunks, builds, useTool, interact, terrainH, waterAt, ORIGIN, SOURCE, updateChunks, fromLatLon, toLatLon, MAPV, seat: () => P.seat, sitOn, standUp, blockers, startMove };
+window.wild = { CHAR, applyChar, openCreator, CH, addBuild, startPlacing, confirmPlacing, placeKey, getPlacing: () => placing, groundAt, collide, query, give, S, P, teleport, slots: () => slots, chunks, builds, useTool, interact, terrainH, waterAt, ORIGIN, SOURCE, updateChunks, fromLatLon, toLatLon, MAPV, seat: () => P.seat, sitOn, standUp, blockers, startMove,
+  roofAbove, doCraft, rainVisible: () => RAIN.mesh.visible, rainHiddenAbove: () => { let n = 0; for (let i = 0, m = Math.min(RAIN.g.drawRange.count, RAIN.N * 2) / 2; i < m; i++) if (RAIN.pos[i * 6 + 4] === RAIN.pos[i * 6 + 1]) n++; return n; } };
+
+// Survival-Debug (Konsole), siehe README „Testen/Debug“
+window.__survival = {
+  tuning: ST,
+  get state() {
+    const e = SV.env || {};
+    return { body: +S.body.toFixed(2), wet: +S.wet.toFixed(1), stage: coldStage(S.body), health: +S.health.toFixed(1), felt: +S.temp.toFixed(1), time: +S.time.toFixed(2),
+      weather: W.state, rain: +W.rain.toFixed(2), next: W.next, weatherLeft: Math.round(W.t), roof: !!SV.roof, atFire: SV.atFire, shade: SV.shade,
+      water: e.water, sun: e.sun !== undefined ? +e.sun.toFixed(2) : null, cloak: cloakWorn(), timeScale: SV.timeScale };
+  },
+  hud: () => ({ main: $('condMain').textContent, tip: $('condTip').textContent, weather: $('tWeather').textContent, warn: $('warn').textContent, hint: $('hint').textContent }),
+  /** 'clear' | 'cloudy' | 'rain' | 'storm' (= Starkregen sofort); secs = Dauer; next = Folgewetter (bei 'cloudy': 'rain' kündigt Schauer an) */
+  setWeather(state, secs, next) {
+    if (state === 'storm') { setWeather(W, 'rain', secs ?? 120, ST, () => 0); W.peak = 1; W.rain = 1; W.cloud = 1; W.dark = 1; }
+    else { setWeather(W, state, secs); if (next) W.next = next; if (state !== 'rain') W.rain = 0; else W.rain = Math.max(W.rain, 0.6); }
+    return this.state;
+  },
+  setWet(v) { S.wet = clamp(v, 0, 100); return this.state; },
+  setBody(v) { S.body = clamp(v, ST.bodyMin, ST.bodyNormal); return this.state; },
+  setTime(h) { S.time = ((h % 24) + 24) % 24; return this.state; },
+  setHealth(v) { S.health = clamp(v, 1, 100); return this.state; },
+  timeScale(n = 1) { SV.timeScale = clamp(n, 0, 120); return SV.timeScale; },
+  /** Spielt secs Sekunden Spielzeit für Tageszeit, Wetter, Körper, Nässe und Feuer sofort durch (Spieler steht still). */
+  advance(secs, step = 0.5) {
+    for (let t = 0; t < secs && !dead; t += step) {
+      const h = Math.min(step, secs - t);
+      S.time += h / 60; if (S.time >= 24) { S.time -= 24; S.day++; }
+      SV.shadeT = 0; tickSurvival(h);
+    }
+    SV.hudT = 0; updateSurvivalHud(0, sunHeight() < -0.05);
+    return this.state;
+  },
+  /** Dachschräge direkt über dem Spieler (auf 2,4 m) – zum schnellen Testen */
+  roof() { return addBuild('roof', P.pos.x, P.pos.z, 0, { y: P.pos.y + WH }); },
+  /** brennendes Lagerfeuer d Meter vor dem Spieler */
+  fire(d = 1.6, fuel = 150) { const f = camFwd(); return addBuild('campfire', P.pos.x + f.x * d, P.pos.z + f.z * d, 0, { fuel }); },
+  cloak(on = true) { if (!count('cloak')) give('cloak', 1, true); S.cloakOn = on; uiDirty = true; return this.state; },
+  /** zum nächsten Wasser teleportieren (sucht Startinsel-Ufer) */
+  swim() { for (let r = 10; r < 600; r += 6) for (let a = 0; a < 24; a++) { const x = P.pos.x + Math.cos(a / 24 * 6.283) * r, z = P.pos.z + Math.sin(a / 24 * 6.283) * r; if (waterDepth(x, z) > 2) { placePlayer(x, z, waterAt(x, z) - 1.15); return { x, z }; } } return null; },
+};
 
 const clock = new THREE.Clock();
 P.camYaw = 0.6;
 function frame() {
   requestAnimationFrame(frame);
-  const dt = Math.min(clock.getDelta(), 0.05);
+  const dt = Math.min(clock.getDelta(), ST.maxFrameDt); // nie mehr als 50 ms pro Frame (Tab-Rückkehr, Ruckler)
   if (started && !dead && !document.hidden && $('pause').classList.contains('hidden')) update(dt);
   rebase(); updateChunks(started ? 6 : 12);
   updateVisuals(dt);
