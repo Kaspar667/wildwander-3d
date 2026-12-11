@@ -216,6 +216,11 @@ test('HUD-Texte', () => {
   assert.equal(d2.cold, 'Du kühlst stark aus'); assert.match(d2.trend, /wärmst dich auf/); assert.match(d2.tip, /Feuer/);
   const d3 = describe({ body: 35.5, wet: 10 }, night(), { body: -0.001, wet: 0 });
   assert.equal(d3.tip, 'Wärm dich am Feuer');
+  // Unter Dach im Starkregen, nass: Ort bleibt sichtbar, kein Sonnen-Tipp
+  const d4 = describe({ body: 37, wet: 50 }, env({ rain: 1, roof: true }), { body: 0, wet: -0.1 });
+  assert.match(d4.tip, /Unter Dach/); assert.doesNotMatch(d4.tip, /Sonne/); assert.match(d4.tip, /Feuer/);
+  const d5 = describe({ body: 35.5, wet: 20 }, night({ roof: true }), { body: -0.001, wet: 0 });
+  assert.equal(d5.tip, '🏠 Unter Dach · Wärm dich am Feuer');
   assert.equal(describe({ body: 37, wet: 0 }, env({}), { body: 0, wet: 0 }).wet, 'Trocken');
 });
 

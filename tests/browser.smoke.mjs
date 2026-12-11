@@ -110,7 +110,8 @@ await step('Wand daneben allein ist KEIN Dach', async () => {
 });
 
 await step('Nacht + Feuer unter Dach: wärmt auf, trocknet, „Du wärmst dich auf“, „Am Feuer“', async () => {
-  await ev(() => { __survival.setTime(23); __survival.setWet(90); __survival.setBody(34.6); __survival.fire(1.4); });
+  // Es stürmt noch: das Feuer bekommt ein eigenes Dach, sonst löscht der Starkregen es (eigener Test weiter unten)
+  await ev(() => { __survival.setTime(23); __survival.setWet(90); __survival.setBody(34.6); const f = __survival.fire(1.4); wild.addBuild('roof', f.x, f.z, 0, { y: wild.P.pos.y + 2.4 }); });
   const s0 = await adv(2); const h = await hud();
   assert.match(h.tip, /Am Feuer unter Dach/); assert.match(h.tip, /wärmst dich auf/);
   await shot('4-feuer-unter-dach-nacht');

@@ -272,12 +272,19 @@ export function describe(st, env, trend, T = SURVIVAL_TUNING) {
   else if (trend.body < -0.0008) tr = stage ? '↓ Du kühlst weiter aus' : '↓ Du kühlst aus';
   if (!tr && trend.wet < -0.05 && st.wet > 2) tr = '↓ Du trocknest';
   if (trend.wet < -0.05 && st.wet > 2 && tr.startsWith('↑')) tr += ' und trocknest';
-  let tip = '';
+  // Tipp = Ort (Am Feuer / Unter Dach) + ggf. ein Ratschlag
   const rainOnYou = !env.roof && env.rain > 0.05;
-  if (env.fireHeat > 0) tip = env.roof ? '🔥 Am Feuer unter Dach' : '🔥 Am Feuer';
-  else if (env.roof) tip = '🏠 Unter Dach';
-  if (rainOnYou && (stage >= 1 || st.wet > T.wetWet || !tip)) tip = 'Such ein Dach';
-  else if (stage >= 1 && !env.fireHeat) tip = 'Wärm dich am Feuer';
-  else if (st.wet >= T.wetWet && env.water === 'none' && !env.fireHeat && !rainOnYou) tip = env.sun > 0.5 ? 'In der Sonne trocknest du schneller' : env.night ? 'Ein Feuer trocknet dich' : 'In der Sonne oder am Feuer trocknest du schneller';
+  let place = '';
+  if (env.fireHeat > 0) place = env.roof ? '🔥 Am Feuer unter Dach' : '🔥 Am Feuer';
+  else if (env.roof) place = '🏠 Unter Dach';
+  let advice = '';
+  if (rainOnYou && (stage >= 1 || st.wet > T.wetWet || !place)) { place = ''; advice = 'Such ein Dach'; }
+  else if (stage >= 1 && !env.fireHeat) advice = 'Wärm dich am Feuer';
+  else if (st.wet >= T.wetWet && env.water === 'none' && !env.fireHeat && !rainOnYou) {
+    // Sonne nur vorschlagen, wenn es gerade nicht regnet und es Tag ist
+    advice = env.sun > 0.5 ? 'In der Sonne trocknest du schneller'
+      : (env.night || env.roof || env.rain > 0.05) ? 'Ein Feuer trocknet dich schneller' : 'In der Sonne oder am Feuer trocknest du schneller';
+  }
+  const tip = [place, advice].filter(Boolean).join(' · ');
   return { wet: wetLabel(st.wet, T), cold, tip, trend: tr, level: stage, stage };
 }
